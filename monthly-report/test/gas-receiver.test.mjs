@@ -1,4 +1,4 @@
-// 受け口（gas/MemberList_envReceiver）の doPost を、偽の SpreadsheetApp などで動かして確かめる。シートにもネットにも触らない。
+// 受け口（gas/MemberList_envReceiver）の receive_ を、偽の SpreadsheetApp などで動かして確かめる。シートにもネットにも触らない。
 //   node monthly-report/test/gas-receiver.test.mjs
 import fs from "node:fs";
 import path from "node:path";
@@ -21,6 +21,10 @@ const MASTER = [
 ];
 const HEAD = ["email_g", "氏名", "所属部門", "OS", "主な入口", "ClaudeCode導入", "Google接続", "Box接続", "crpc-tools導入", "Orca導入", "月次報告_直近提出月", "Claude席", "確認日"];
 
+class TestDate extends Date {
+  static now() { return Date.parse("2026-12-12T00:00:00Z"); }
+}
+
 function setup(rows) {
   const grid = { "Master": MASTER.map((r) => [...r]), "メンバー": [HEAD, ...rows].map((r) => [...r]) };
   const writes = [];
@@ -28,17 +32,19 @@ function setup(rows) {
     getDataRange: () => ({ getValues: () => grid[name].map((r) => [...r]), getDisplayValues: () => grid[name].map((r) => r.map((v) => (v instanceof Date ? `${v.getFullYear()}/${String(v.getMonth() + 1).padStart(2, "0")}` : String(v)))) }),
     getRange: (r, c) => ({ setValue: (v) => { writes.push([r, c, v]); grid[name][r - 1][c - 1] = typeof v === "string" && v.startsWith("'") ? v.slice(1) : v; } }),
   });
-  const props = { TOKEN: "aikotoba" };
+  const props = {};
   const ctx = {
     SpreadsheetApp: { getActiveSpreadsheet: () => ({ getSheetByName: (n) => sheet(n) }) },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; }, getProperties: () => ({ ...props }) }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     ContentService: { MimeType: { JSON: "json" }, createTextOutput: (s) => ({ setMimeType: () => ({ body: JSON.parse(s) }) }) },
-    Date, JSON, Object, String, Number, isNaN,
+    Date: TestDate,
+    JSON, Object, String, Number, isNaN,
   };
   vm.createContext(ctx);
   vm.runInContext(code, ctx);
-  const post = (body) => ctx.doPost({ postData: { contents: typeof body === "string" ? body : JSON.stringify(body) } }).body;
+  assert.equal(typeof ctx.doPost, "undefined");
+  const post = (body, email = "t@example.jp") => ctx.receive_({ postData: { contents: typeof body === "string" ? body : JSON.stringify(body) } }, email).body;
   return { post, grid, writes, props };
 }
 
@@ -52,26 +58,41 @@ const col = (n) => HEAD.indexOf(n);
 let n = 0;
 const t = (title, fn) => { fn(); n++; console.log(`ok ${n} ${title}`); };
 
-t("合言葉が違えば書かない", () => {
+t("本文のメールアドレスや氏名だけでは書かない", () => {
   const s = setup([row()]);
-  assert.deepEqual(s.post({ token: "x", report: report() }), { ok: false, error: "合言葉が違う" });
+  assert.equal(s.post({ report: report(), email_g: "t@example.jp" }, "").ok, false);
   assert.equal(s.writes.length, 0);
+});
+t("一覧にない認証アカウントや重複する行を拒む", () => {
+  const s = setup([row()]);
+  assert.equal(s.post({ report: report() }, "other@example.jp").ok, false);
+  assert.equal(s.writes.length, 0);
+  const duplicate = setup([row(), row()]);
+  assert.equal(duplicate.post({ report: report() }).ok, false);
+  assert.equal(duplicate.writes.length, 0);
+});
+t("同姓同名でも認証アカウントの行だけを更新する", () => {
+  const other = row();
+  other[0] = "other@example.jp";
+  const s = setup([row(), other]);
+  assert.equal(s.post({ report: report({ email_g: "t@example.jp" }) }, "other@example.jp").ok, true);
+  assert.ok(s.writes.length && s.writes.every(([r]) => r === 3));
 });
 t("JSON でない本文は断る", () => {
   assert.equal(setup([row()]).post("not json").ok, false);
 });
 t("形が違えば断る（端末名に使えない文字）", () => {
   const s = setup([row()]);
-  assert.equal(s.post({ token: "aikotoba", report: report({ host: "../x" }) }).error, "点検の形が違う");
+  assert.equal(s.post({ report: report({ host: "../x" }) }).error, "点検の形が違う");
 });
-t("氏名の行が無ければ行を足さずに断る", () => {
+t("氏名が一致しなければ行を足さずに断る", () => {
   const s = setup([row()]);
-  assert.equal(s.post({ token: "aikotoba", report: report({ name: "別人" }) }).error, "一覧に氏名の行が無い");
+  assert.equal(s.post({ report: report({ name: "別人" }) }).error, "更新先を確認できない");
   assert.equal(s.grid["メンバー"].length, 2);
 });
 t("自動の列だけを書き、未確認は上書きしない（人の列・確認日は触らない）", () => {
   const s = setup([row()]);
-  const a = s.post({ token: "aikotoba", report: report() });
+  const a = s.post({ report: report() });
   assert.deepEqual(a, { ok: true, written: ["OS", "主な入口", "ClaudeCode導入", "Google接続", "Box接続", "crpc-tools導入"], skipped: [] });
   const r = s.grid["メンバー"][1];
   assert.equal(r[col("OS")], "Mac");
@@ -83,21 +104,21 @@ t("自動の列だけを書き、未確認は上書きしない（人の列・�
 });
 t("同じ内容をもう一度送っても書かない", () => {
   const s = setup([row()]);
-  s.post({ token: "aikotoba", report: report() });
+  s.post({ report: report() });
   const before = s.writes.length;
-  assert.deepEqual(s.post({ token: "aikotoba", report: report() }).written, []);
+  assert.deepEqual(s.post({ report: report() }).written, []);
   assert.equal(s.writes.length, before);
 });
 t("選択肢に無い値はその列を書かずに返す", () => {
   const s = setup([row()]);
-  const a = s.post({ token: "aikotoba", report: report({ values: { ...report().values, "Box接続": "Dropbox", "月次報告_直近提出月": "2026-11" } }) });
+  const a = s.post({ report: report({ values: { ...report().values, "Box接続": "Dropbox", "月次報告_直近提出月": "2026-11" } }) });
   assert.deepEqual(a.skipped, ["Box接続", "月次報告_直近提出月"]);
   assert.equal(s.grid["メンバー"][1][col("Box接続")], "未確認");
 });
 t("2台目の Windows の端末で OS が Mac・Windows になり、済は未で戻らない", () => {
   const s = setup([row()]);
-  s.post({ token: "aikotoba", report: report() });
-  const a = s.post({ token: "aikotoba", report: report({ host: "test-win", checkedAt: "2026-12-11T10:00:00.000Z", values: { ...report().values, "OS": "Windows", "crpc-tools導入": "未", "Google接続": "自前MCP" } }) });
+  s.post({ report: report() });
+  const a = s.post({ report: report({ host: "test-win", checkedAt: "2026-12-11T10:00:00.000Z", values: { ...report().values, "OS": "Windows", "crpc-tools導入": "未", "Google接続": "自前MCP" } }) });
   const r = s.grid["メンバー"][1];
   assert.equal(r[col("OS")], "Mac・Windows");
   assert.equal(r[col("crpc-tools導入")], "済");
@@ -106,28 +127,28 @@ t("2台目の Windows の端末で OS が Mac・Windows になり、済は未で
 });
 t("種別未確認は、セルに値があれば上書きしない", () => {
   const s = setup([row()]);
-  s.post({ token: "aikotoba", report: report({ values: { "主な入口": "Claude Code（種別未確認）" } }) });
+  s.post({ report: report({ values: { "主な入口": "Claude Code（種別未確認）" } }) });
   assert.equal(s.grid["メンバー"][1][col("主な入口")], "Cowork");
 });
 t("直近提出月は文字のまま書き、日付のセルには日付で書く", () => {
   const s = setup([row()]);
-  s.post({ token: "aikotoba", report: report({ values: { "月次報告_直近提出月": "2026/11" } }) });
+  s.post({ report: report({ values: { "月次報告_直近提出月": "2026/11" } }) });
   assert.deepEqual(s.writes.at(-1), [2, col("月次報告_直近提出月") + 1, "'2026/11"]);
-  const r2 = row(); r2[col("月次報告_直近提出月")] = new Date(2026, 9, 1);
+  const r2 = row(); r2[col("月次報告_直近提出月")] = new TestDate(2026, 9, 1);
   const s2 = setup([r2]);
-  s2.post({ token: "aikotoba", report: report({ values: { "月次報告_直近提出月": "2026/11" } }) });
+  s2.post({ report: report({ values: { "月次報告_直近提出月": "2026/11" } }) });
   const v = s2.writes.at(-1)[2];
   assert.ok(v instanceof Date && v.getFullYear() === 2026 && v.getMonth() === 10 && v.getDate() === 1);
 });
 t("120日より前に点検した端末は合わせない", () => {
   const s = setup([row()]);
-  s.props["dev\t試験太郎\told-win"] = JSON.stringify({ checkedAt: "2026-01-01T00:00:00.000Z", values: { "OS": "Windows" } });
-  s.post({ token: "aikotoba", report: report() });
+  s.props["dev\tt@example.jp\told-win"] = JSON.stringify({ checkedAt: "2026-01-01T00:00:00.000Z", values: { "OS": "Windows" } });
+  s.post({ report: report() });
   assert.equal(s.grid["メンバー"][1][col("OS")], "Mac");
 });
-t("合言葉が未設定なら断る", () => {
+t("組織が一致しなければ書かない", () => {
   const s = setup([row()]);
-  delete s.props.TOKEN;
-  assert.equal(s.post({ token: "", report: report() }).ok, false);
+  assert.equal(s.post({ report: report({ org: "other" }) }).ok, false);
+  assert.equal(s.writes.length, 0);
 });
 console.log(`すべて通過（${n} 件）`);

@@ -1,17 +1,9 @@
-// CRPC AI活用 メンバー一覧の受け口（Apps Script の Web アプリ）。
-// 各端末の envcheck.mjs（monthly-report/）が送る端末の環境の点検を受け取り、「メンバー」タブの氏名の行の自動の列だけを書く。
-// 一覧のスプレッドシートに紐づけたスクリプトとして置き、持ち主（一覧の編集権限がある人）の権限で動く。
-// 公開の手順は monthly-report/README.md「受け口の公開（オーナー）」。
-//
-// 受け取る本文（JSON）：{ token, report: { schema: 1, name, host, checkedAt, entryMonth, values: { 列名: 値 } } }
-// 返す本文（JSON）：{ ok: true, written: [列名], skipped: [列名] } か { ok: false, error }
-//
-// 書き方の規則
-// - 合言葉（スクリプト プロパティ TOKEN）が合わなければ何もしない
-// - 書くのは COLUMNS の列だけ。人が選ぶ列（Claude席・利用段階・支援の担当など）と確認日は書かない
+// 端末の点検結果を集計する試験用の処理。Webアプリの入口は設けない。
+// verifiedEmail は認証したアカウントからサーバー側で取得する。送信本文から渡さない。
+// 書くのは COLUMNS の列だけ。人が選ぶ列と確認日は書かない。
 // - 値は Master タブのその列の選択肢にあるものだけを受け付ける。無い値はその列を書かずに skipped で返す
-// - 氏名の行が無ければ行を足さずに断る
-// - 端末ごとの最新の値をスクリプト プロパティに持ち、同じ氏名の端末を合わせてから書く（合わせ方は mergeDevices の上）
+// - email_g が一意に一致し、氏名にも矛盾がないときだけ反映する
+// - 端末ごとの最新の値をスクリプト プロパティに持ち、同じアカウントの端末を合わせてから書く（合わせ方は mergeDevices の上）
 // - 合わせた値が「未確認」・空なら書かない。「Claude Code（種別未確認）」「接続あり（経路未確認）」は、セルに値があれば上書きしない
 
 var TAB = 'メンバー';
@@ -29,7 +21,7 @@ var COLUMNS = {
   'Orca導入': '済・未',
   '月次報告_直近提出月': null
 };
-var MONTH_RE = /^\d{4}\/\d{2}$/;
+var MONTH_RE = /^\d{4}\/(0[1-9]|1[0-2])$/;
 var HOST_RE = /^[A-Za-z0-9-]{1,40}$/;
 var WEAK = ['Claude Code（種別未確認）', '接続あり（経路未確認）'];
 var DEVICE_TTL_DAYS = 120; // これより前に点検した端末は合わせない（使わなくなった端末）
@@ -38,35 +30,30 @@ var RANK = {
   'Box接続': ['box（claude-toolkit）', '旧Box CLI', '組織コネクタ', '接続あり（経路未確認）', '無']
 };
 
-function doGet() {
-  return json_({ ok: true, service: 'crpc-envcheck' });
-}
-
-function doPost(e) {
+function receive_(e, verifiedEmail) {
+  var email = typeof verifiedEmail === 'string' ? verifiedEmail.trim().toLowerCase() : '';
+  if (!email) return json_({ ok: false, error: '利用者を確認できない' });
   var body;
   try {
     body = JSON.parse((e && e.postData && e.postData.contents) || '');
   } catch (err) {
     return json_({ ok: false, error: '本文が JSON でない' });
   }
-  var token = PropertiesService.getScriptProperties().getProperty('TOKEN');
-  if (!token) return json_({ ok: false, error: '受け口に合言葉が設定されていない' });
-  if (!body || body.token !== token) return json_({ ok: false, error: '合言葉が違う' });
-  var r = body.report || {};
+  var r = (body && body.report) || {};
   var name = String(r.name || '').replace(/[\s　]/g, '');
-  if (r.schema !== 1 || !name || !HOST_RE.test(String(r.host || '')) || !r.values || typeof r.values !== 'object' || isNaN(Date.parse(r.checkedAt))) {
+  if (r.schema !== 1 || r.org !== 'crpc' || !name || !HOST_RE.test(String(r.host || '')) || !r.values || typeof r.values !== 'object' || isNaN(Date.parse(r.checkedAt))) {
     return json_({ ok: false, error: '点検の形が違う' });
   }
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    return json_(write_(name, String(r.host), r));
+    return json_(write_(email, name, String(r.host), r));
   } finally {
     lock.releaseLock();
   }
 }
 
-function write_(name, host, r) {
+function write_(email, name, host, r) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var choices = masterChoices_(ss.getSheetByName(MASTER));
   var sheet = ss.getSheetByName(TAB);
@@ -74,11 +61,16 @@ function write_(name, host, r) {
   var shown = sheet.getDataRange().getDisplayValues();
   var head = data[0].map(String);
   var nameIdx = head.indexOf(NAME_COLUMN);
+  var emailIdx = head.indexOf('email_g');
+  var invalid = { ok: false, error: '更新先を確認できない' };
+  if (emailIdx < 0 || nameIdx < 0 || head.lastIndexOf('email_g') !== emailIdx) return invalid;
   var row = -1;
   for (var i = 1; i < data.length; i++) {
-    if (String(data[i][nameIdx]).replace(/[\s　]/g, '') === name) { row = i; break; }
+    if (String(data[i][emailIdx]).trim().toLowerCase() !== email) continue;
+    if (row >= 0) return invalid;
+    row = i;
   }
-  if (row < 0) return { ok: false, error: '一覧に氏名の行が無い' };
+  if (row < 0 || String(data[row][nameIdx]).replace(/[\s　]/g, '') !== name) return invalid;
 
   // この端末の値のうち、選択肢にあるものだけを残す
   var skipped = [];
@@ -90,16 +82,16 @@ function write_(name, host, r) {
     values[col] = v;
   });
 
-  // 端末ごとの最新を持ち、同じ氏名の端末を合わせる
+  // 端末ごとの最新を持ち、同じアカウントの端末を合わせる
   var props = PropertiesService.getScriptProperties();
-  var key = 'dev\t' + name + '\t' + host;
+  var key = 'dev\t' + email + '\t' + host;
   var prev = JSON.parse(props.getProperty(key) || 'null');
   if (!prev || String(prev.checkedAt) <= String(r.checkedAt)) {
     props.setProperty(key, JSON.stringify({ checkedAt: r.checkedAt, values: values }));
   }
   var limit = new Date(Date.now() - DEVICE_TTL_DAYS * 86400000).toISOString();
   var all = props.getProperties();
-  var devs = Object.keys(all).filter(function (k) { return k.indexOf('dev\t' + name + '\t') === 0; })
+  var devs = Object.keys(all).filter(function (k) { return k.indexOf('dev\t' + email + '\t') === 0; })
     .map(function (k) { return JSON.parse(all[k]); })
     .filter(function (d) { return String(d.checkedAt) >= limit; });
   var merged = mergeDevices_(devs);
@@ -145,7 +137,7 @@ function valid_(col, v, choices) {
   return (choices[m] || []).indexOf(v) >= 0;
 }
 
-// 同じ氏名の端末を合わせる
+// 同じアカウントの端末を合わせる
 // OS：端末の OS を合わせる（Mac と Windows の両方なら「Mac・Windows」）
 // 導入の列：どれかの端末で「済」なら済、すべて「未」なら未、それ以外は未確認
 // 主な入口：「未確認」「Claude Code（種別未確認）」でない値のうち、最も新しく点検した端末のもの。無ければ種別未確認、それも無ければ未確認

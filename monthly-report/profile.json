@@ -11,10 +11,5 @@
   "afterRun": [
     "envcheck.mjs"
   ],
-  "envEndpointBox": {
-    "folder": "435462839620",
-    "name": "envcheck-endpoint.json",
-    "path": "Projects/センター共通/AI活用"
-  },
   "setupHint": "crpc-tools の install.bat（Mac は install.command）をもう一度実行してください"
 }
